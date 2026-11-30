@@ -39,6 +39,11 @@ describe('LandingPage', () => {
     renderLandingPage()
     expect(screen.getByRole('link', { name: 'About BadgeTag' })).toHaveAttribute('href', '/about')
   })
+
+  it('links to the privacy policy from the footer', () => {
+    renderLandingPage()
+    expect(screen.getByRole('link', { name: 'Privacy Policy' })).toHaveAttribute('href', '/privacy')
+  })
 })
 
 describe('LandingPage already-authenticated redirect', () => {

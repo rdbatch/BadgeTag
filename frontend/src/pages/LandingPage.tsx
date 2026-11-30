@@ -399,6 +399,12 @@ export function LandingPage() {
           </div>
         )}
       </div>
+
+      <nav className={`absolute bottom-4 left-0 right-0 text-center text-sm ${activeTheme.textMuted}`}>
+        <Link to="/privacy" className="underline underline-offset-2 transition-opacity hover:opacity-80">
+          Privacy Policy
+        </Link>
+      </nav>
     </main>
   )
 }
