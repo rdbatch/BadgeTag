@@ -978,5 +978,16 @@ describe('EditProfilePage header menu', () => {
       expect(screen.getByText('About page')).toBeInTheDocument()
     })
   })
+
+  it('links to the privacy policy from the page footer', async () => {
+    seedSession()
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 404 })
+
+    renderEditPage()
+
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: 'Privacy Policy' })).toHaveAttribute('href', '/privacy')
+    })
+  })
 })
 

@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback, type FormEvent, type ChangeEvent } from 'react'
-import { useNavigate } from 'react-router'
+import { useNavigate, Link } from 'react-router'
 import { useAuth } from '../auth'
 import {
   themes,
@@ -946,6 +946,12 @@ export function EditProfilePage() {
             setTheme('custom')
           }}
         />
+
+        <footer className={`mt-12 text-center text-sm ${activeTheme.textMuted}`}>
+          <Link to="/privacy" className="underline underline-offset-2 transition-opacity hover:opacity-80">
+            Privacy Policy
+          </Link>
+        </footer>
       </div>
     </main>
   )

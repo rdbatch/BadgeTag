@@ -4,6 +4,7 @@ import { EditProfilePage } from './pages/EditProfilePage'
 import { PublicCardPage } from './pages/PublicCardPage'
 import { ConnectionsPage } from './pages/ConnectionsPage'
 import { AboutPage } from './pages/AboutPage'
+import { PrivacyPage } from './pages/PrivacyPage'
 import { AdminPage } from './pages/AdminPage'
 
 export const router = createBrowserRouter([
@@ -30,6 +31,10 @@ export const router = createBrowserRouter([
   {
     path: '/about',
     element: <AboutPage />,
+  },
+  {
+    path: '/privacy',
+    element: <PrivacyPage />,
   },
   // Custom vanity URLs (`/@{slug}`). React Router's path syntax can't
   // combine a literal `@` with a `:param` in the same segment, so this is
