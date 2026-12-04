@@ -628,9 +628,10 @@ impl ProfileStore {
         self.get_profile_full(&profile_id).await
     }
 
-    /// Delete a profile, all its link items, its `EMAIL#` pointer, and the
-    /// user's Cognito account. The caller's own access token is passed through
-    /// to Cognito's `DeleteUser` API — no admin credentials are required.
+    /// Delete a profile, all its link items, the account's `EMAIL#` partition
+    /// (pointer and saved connections), and the user's Cognito account. The
+    /// caller's own access token is passed through to Cognito's `DeleteUser`
+    /// API — no admin credentials are required.
     pub async fn delete_profile(&self, email: &str, access_token: &str) -> Result<(), AppError> {
         let profile_id = self
             .get_profile_id_for_email(email)
@@ -677,16 +678,10 @@ impl ProfileStore {
                 .map_err(|e| AppError::Internal(format!("DynamoDB delete failed: {e}")))?;
         }
 
-        // Delete the EMAIL# pointer so a future signup gets a fresh
-        // randomly-assigned ID rather than reusing the deleted one.
-        self.dynamo
-            .delete_item()
-            .table_name(&self.table_name)
-            .key("pk", AttributeValue::S(Self::email_pk(email)))
-            .key("sk", AttributeValue::S(EMAIL_POINTER_SK.to_string()))
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("DynamoDB pointer delete failed: {e}")))?;
+        // Connections belong to the account, not the profile, so they go with
+        // it. This also removes the EMAIL# pointer, so a future signup gets a
+        // fresh randomly-assigned ID rather than reusing the deleted one.
+        self.delete_email_partition(email).await?;
 
         // Delete the SLUG# pointer too, if one was claimed — otherwise the
         // slug would stay permanently reserved by a profile that no longer
@@ -728,6 +723,53 @@ impl ProfileStore {
             .map_err(|e| AppError::Internal(format!("Cognito user deletion failed: {e}")))?;
 
         Ok(())
+    }
+
+    /// Deletes every item in an account's `EMAIL#` partition: the `POINTER`
+    /// item and each `CONNECTION#` item the account saved. Pages through the
+    /// partition so accounts with many connections are fully cleared. Query
+    /// results are sorted by `sk`, so `POINTER` (after `CONNECTION#`) is
+    /// deleted last: if a connection delete fails, the pointer survives and a
+    /// retry still finds the account.
+    async fn delete_email_partition(&self, email: &str) -> Result<(), AppError> {
+        let pk = Self::email_pk(email);
+        let mut exclusive_start_key = None;
+
+        loop {
+            let result = self
+                .dynamo
+                .query()
+                .table_name(&self.table_name)
+                .key_condition_expression("pk = :pk")
+                .expression_attribute_values(":pk", AttributeValue::S(pk.clone()))
+                .set_exclusive_start_key(exclusive_start_key)
+                .send()
+                .await
+                .map_err(|e| AppError::Internal(format!("DynamoDB query failed: {e}")))?;
+
+            for item in result.items() {
+                let sk = item
+                    .get("sk")
+                    .cloned()
+                    .unwrap_or_else(|| AttributeValue::S(String::new()));
+
+                self.dynamo
+                    .delete_item()
+                    .table_name(&self.table_name)
+                    .key("pk", AttributeValue::S(pk.clone()))
+                    .key("sk", sk)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        AppError::Internal(format!("DynamoDB email partition delete failed: {e}"))
+                    })?;
+            }
+
+            match result.last_evaluated_key() {
+                Some(key) => exclusive_start_key = Some(key.clone()),
+                None => return Ok(()),
+            }
+        }
     }
 
     /// Creates a new connection under the authenticated user's own email
@@ -1588,6 +1630,154 @@ mod resolve_profile_id_tests {
             .await
             .expect("should not touch the network for a non-@ input");
         assert_eq!(resolved, "abc123def456");
+    }
+}
+
+#[cfg(test)]
+mod delete_profile_tests {
+    use super::*;
+    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_smithy_runtime_api::http::{Request, Response, StatusCode};
+    use aws_smithy_types::body::SdkBody;
+
+    const EMAIL: &str = "owner@example.com";
+    const PROFILE_ID: &str = "abc123def456";
+
+    /// A canned 200 reply. The replay client answers requests in order, so
+    /// the scripted replies must follow the order `delete_profile` sends them.
+    fn reply(body: &str) -> ReplayEvent {
+        ReplayEvent::new(
+            Request::new(SdkBody::empty()),
+            Response::new(
+                StatusCode::try_from(200u16).expect("valid status"),
+                SdkBody::from(body),
+            ),
+        )
+    }
+
+    /// A `ProfileStore` whose DynamoDB, S3 and Cognito clients all share one
+    /// scripted reply sequence and record every request they send.
+    fn store_replaying(events: Vec<ReplayEvent>) -> (ProfileStore, StaticReplayClient) {
+        let replay = StaticReplayClient::new(events);
+        let dynamo_config = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_dynamodb::config::Credentials::for_tests())
+            .http_client(replay.clone())
+            .build();
+        let s3_config = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::for_tests())
+            .http_client(replay.clone())
+            .build();
+        let cognito_config = aws_sdk_cognitoidentityprovider::Config::builder()
+            .behavior_version(aws_sdk_cognitoidentityprovider::config::BehaviorVersion::latest())
+            .region(aws_sdk_cognitoidentityprovider::config::Region::new(
+                "us-east-1",
+            ))
+            .credentials_provider(aws_sdk_cognitoidentityprovider::config::Credentials::for_tests())
+            .http_client(replay.clone())
+            .build();
+
+        let store = ProfileStore::new(
+            aws_sdk_dynamodb::Client::from_conf(dynamo_config),
+            aws_sdk_s3::Client::from_conf(s3_config),
+            aws_sdk_cognitoidentityprovider::Client::from_conf(cognito_config),
+            "test-table".to_string(),
+            "test-bucket".to_string(),
+            "".to_string(),
+            "".to_string(),
+        );
+        (store, replay)
+    }
+
+    /// Sort keys (`sk`) of every DynamoDB `DeleteItem` request whose partition
+    /// key is `pk`, in the order they were sent.
+    fn deleted_sort_keys(replay: &StaticReplayClient, pk: &str) -> Vec<String> {
+        replay
+            .actual_requests()
+            .filter(|req| {
+                req.headers()
+                    .get("x-amz-target")
+                    .is_some_and(|target| target.ends_with(".DeleteItem"))
+            })
+            .filter_map(|req| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(req.body().bytes().expect("buffered body"))
+                        .expect("DeleteItem body is JSON");
+                let key = &body["Key"];
+                (key["pk"]["S"] == pk).then(|| key["sk"]["S"].as_str().unwrap().to_string())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn removes_connections_saved_under_the_account_email() {
+        let email_pk = ProfileStore::email_pk(EMAIL);
+        let events = vec![
+            // get_profile_id_for_email: the EMAIL# pointer.
+            reply(&format!(
+                r#"{{"Item":{{"pk":{{"S":"{email_pk}"}},"sk":{{"S":"POINTER"}},"profile_id":{{"S":"{PROFILE_ID}"}}}}}}"#
+            )),
+            // Profile partition: one PROFILE item carrying a slug.
+            reply(&format!(
+                r#"{{"Items":[{{"pk":{{"S":"PROFILE#{PROFILE_ID}"}},"sk":{{"S":"PROFILE"}},"slug":{{"S":"ada"}}}}]}}"#
+            )),
+            reply("{}"), // DeleteItem PROFILE
+            // Account partition, page 1: first connection, more pages follow.
+            reply(&format!(
+                r#"{{"Items":[{{"pk":{{"S":"{email_pk}"}},"sk":{{"S":"CONNECTION#conn1"}}}}],"LastEvaluatedKey":{{"pk":{{"S":"{email_pk}"}},"sk":{{"S":"CONNECTION#conn1"}}}}}}"#
+            )),
+            reply("{}"), // DeleteItem CONNECTION#conn1
+            // Account partition, page 2: last connection and the pointer.
+            reply(&format!(
+                r#"{{"Items":[{{"pk":{{"S":"{email_pk}"}},"sk":{{"S":"CONNECTION#conn2"}}}},{{"pk":{{"S":"{email_pk}"}},"sk":{{"S":"POINTER"}}}}]}}"#
+            )),
+            reply("{}"), // DeleteItem CONNECTION#conn2
+            reply("{}"), // DeleteItem POINTER
+            reply("{}"), // DeleteItem SLUG#ada
+            reply("{}"), // Cognito DeleteUser
+        ];
+        let (store, replay) = store_replaying(events);
+
+        store
+            .delete_profile(EMAIL, "access-token")
+            .await
+            .expect("delete should succeed");
+
+        let mut deleted = deleted_sort_keys(&replay, &email_pk);
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            vec!["CONNECTION#conn1", "CONNECTION#conn2", "POINTER"],
+            "every item in the account's EMAIL# partition must be deleted"
+        );
+
+        let email_queries: Vec<serde_json::Value> = replay
+            .actual_requests()
+            .filter(|req| {
+                req.headers()
+                    .get("x-amz-target")
+                    .is_some_and(|target| target.ends_with(".Query"))
+            })
+            .map(|req| {
+                serde_json::from_slice(req.body().bytes().expect("buffered body"))
+                    .expect("Query body is JSON")
+            })
+            .filter(|body: &serde_json::Value| {
+                body["ExpressionAttributeValues"][":pk"]["S"] == email_pk.as_str()
+            })
+            .collect();
+        assert_eq!(
+            email_queries.len(),
+            2,
+            "account partition is read until exhausted"
+        );
+        assert_eq!(
+            email_queries[1]["ExclusiveStartKey"]["sk"]["S"], "CONNECTION#conn1",
+            "second page must resume from the first page's LastEvaluatedKey"
+        );
     }
 }
 
